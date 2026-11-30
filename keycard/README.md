@@ -11,7 +11,7 @@ Rather than relying on static scripts, mock payloads, or shared root API keys, t
 ```mermaid
 flowchart TD
     subgraph Human["Human Layer"]
-        Alice["Alice (Human Principal)<br/>Authenticates via Keycard IdP (OIDC Login)<br/>sub='alice', sub_profile='user'"]
+        Alice["Alice (Human Principal)<br/>Authenticates via Local Keycard-Compatible STS/IdP Simulator<br/>sub='alice', sub_profile='user'"]
     end
 
     subgraph Orchestration["Client & Orchestration Layer"]
@@ -19,7 +19,7 @@ flowchart TD
     end
 
     subgraph SecurityFabric["Keycard Security Fabric (Port 8088)"]
-        IdP["Keycard IdP / Login Endpoint (/idp/login)<br/>- Authenticates Human User Alice<br/>- Issues User Token with sub_profile='user'"]
+        IdP["Keycard-Compatible STS/IdP Simulator (/idp/login)<br/>- Authenticates Human User Alice<br/>- Issues User Token with sub_profile='user'"]
         STS["Keycard Local STS Server (/oauth/token)<br/>- RFC 8414 OAuth Metadata<br/>- Dynamic RS256 JWKS (/oauth/jwks)<br/>- RFC 8693 Token Exchange<br/>- Central Session Revocation (/oauth/revoke)<br/>- Immutable Delegation Audit Ledger (/audit)"]
     end
 
@@ -35,7 +35,7 @@ flowchart TD
         C_MW -->|"Permitted (Passthrough)"| C_EXEC
     end
 
-    Alice -->|"1. User Authentication (OIDC Login)"| IdP
+    Alice -->|"1. User Authentication (Local IdP Simulator)"| IdP
     IdP -->|"2. Genuine User Token (sub_profile='user')"| Alice
     Alice -->|"3. Natural Language Task + User Token"| AgentA
     AgentA -->|"4. RFC 8693 Token Exchange (subject_token=Alice Token)"| STS
@@ -44,7 +44,7 @@ flowchart TD
     B_EXEC -->|"7. POST /a2a/jsonrpc (Bearer Token C)"| C_MW
     C_EXEC -->|"8. Verifiable Evidence Seal"| B_EXEC
     B_EXEC -->|"9. Complete Sealed Report"| AgentA
-    AgentA -->|"10. Mathematical Signature Verification"| Alice
+    AgentA -->|"10. Cryptographic Evidence Verification"| Alice
 ```
 
 ---
@@ -93,40 +93,154 @@ To maintain rigorous technical precision, this codebase separates **Official Key
 | **`keycard_user`** | Context Helper | Official SDK (`keycardai-a2a`) | Extracts `KeycardUser` (carrying `sub`, `client_id`, `scopes`, and `access_token`) from the A2A execution context. |
 | **`requires`** | Route Guard | Official SDK (`keycardai-starlette`) | Declarative decorator enforcing required scopes (`insufficient_scope` 403 challenge). |
 | **`keycard_server.py`** | Security Fabric | Local Reference Simulator | Local OAuth 2.0 / RFC 8693 Authorization Server (Port 8088) emulating the contract of Keycard Cloud Zone (`https://<zone_id>.keycard.cloud`). |
+| **`cedar_policy.py`** | Authorization Engine | In-Process Policy Evaluator (`cedarpy`) | Local Cedar policy engine directly evaluated by Agent B and Agent C middleware to enforce fine-grained ABAC decisions (`PERMIT` vs `DENY`). |
 
-### Cedar Policy Representation in Keycard Cloud
-In production Keycard Cloud, the authorization rules enforced in this demonstration map directly to **Cedar policies**:
+### Live Cedar Policy Authorization (`cedar_policy.py`)
+Each receiving agent independently evaluates Cedar policies before allowing execution:
 
 ```cedar
-// Policy 1: Permit Agent B to investigate incidents and read database logs on behalf of Alice
+// Policy 1: Permit Agent B to investigate incidents on production databases for Alice
+@id("policy_agent_b_investigate")
 permit(
-    principal in Keycard::Role::"IncidentInvestigator",
+    principal == Keycard::Agent::"agent-b",
     action in [Keycard::Action::"incident:investigate", Keycard::Action::"db:read"],
-    resource == Keycard::Resource::"ProductionWorkload"
-) when {
-    context.sub_profile == "user" && context.root_subject == "alice"
+    resource
+)
+when {
+    (resource == Keycard::Resource::"production/customers" ||
+     resource == Keycard::Resource::"production/incident-logs") &&
+    context.root_subject == "alice" &&
+    context.token_valid == true
 };
 
 // Policy 2: Permit Agent C to cryptographically seal audit records
+@id("policy_agent_c_audit_vault")
 permit(
-    principal == Keycard::Application::"agent-b",
+    principal == Keycard::Agent::"agent-c",
     action == Keycard::Action::"audit:write",
-    resource == Keycard::Resource::"AuditVault"
-) when {
-    context.delegation_chain.contains("agent-a")
+    resource == Keycard::Resource::"audit/vault"
+)
+when {
+    context.root_subject == "alice" &&
+    context.token_valid == true
 };
 
-// Policy 3: Explicitly forbid destructive database actions
+// Policy 3: Explicit Zero-Trust Forbid - Prohibit destructive database operations
+@id("policy_forbid_db_destruction")
 forbid(
     principal,
-    action == Keycard::Action::"db:delete",
-    resource == Keycard::Resource::"ProductionWorkload"
+    action in [
+        Keycard::Action::"db:delete",
+        Keycard::Action::"db:drop",
+        Keycard::Action::"db:truncate",
+        Keycard::Action::"admin:root"
+    ],
+    resource
 );
 ```
 
 ---
 
-## 4. Human Identity vs. Machine Credentials & Delegation Lineage
+## 4. The 5-Stage Showcase Flow: Secure Multi-Agent Authorization
+
+> **Central Principle:** An agent can communicate with another agent, but it **cannot execute an operation** unless its identity, delegated permissions, and applicable authorization policies allow it.
+
+```text
+┌───────────────────────────┐     ┌───────────────────────────┐     ┌───────────────────────────┐
+│         STAGE 01          │     │         STAGE 02          │     │         STAGE 03          │
+│ Agent Identity & Lineage  │ ──> │   Middleware Policing     │ ──> │ Cedar Policy Evaluation   │
+│ • Alice IdP Auth (OIDC)   │     │ • JWT Signature (RS256)   │     │ • Principal: agent-b      │
+│ • RFC 8693 Token Exchange │     │ • Audience & Expiry Check │     │ • Action: incident:inv... │
+│ • act: agent-a -> agent-b │     │ • Real-Time Revocation    │     │ • Decision: PERMIT / DENY │
+└───────────────────────────┘     └───────────────────────────┘     └───────────────────────────┘
+                                                                                  │
+                                                                                  ▼
+┌───────────────────────────┐     ┌───────────────────────────┐     ┌───────────────────────────┐
+│         STAGE 05          │     │         STAGE 04          │     │    EXECUTION BOUNDARY     │
+│   Security Verification   │ <── │ Autonomous Agent Exec     │ <── │ If PERMIT: Yields control │
+│ • Observability View      │     │ • Nemotron LLM Reasoning  │     │ If DENY: 403 Forbidden    │
+│ • Scenario A (Permit)     │     │ • Autonomous Hop 2 Deleg. │     │ (Executor NOT touched!)   │
+│ • Scenario B (Deny)       │     │ • Agent C Evidence Seal   │     └───────────────────────────┘
+└───────────────────────────┘     └───────────────────────────┘
+```
+
+### The 5 Stages Explained:
+1. **Stage 01: Agent Identity and Delegation**: Alice authenticates through the **local Keycard-compatible STS/IdP simulator** (`/idp/login`). Agent A receives Alice's user context (`sub_profile='user'`) and performs RFC 8693 token exchange for Agent B. Agent B subsequently exchanges credentials for Agent C, preserving Alice as the root human principal in the nested actor chain:
+   ```text
+   Alice (sub)
+     └── Agent A (act)
+           └── Agent B (nested act)
+                 └── Agent C (token recipient)
+   ```
+   Lineage: `[alice -> agent-a -> agent-b -> agent-c]`. Agent C is the recipient of Token C, not an actor in its own incoming token.
+2. **Stage 02: Middleware Enforcement**: Every inbound request is intercepted locally by `KeycardAuthBackend` inside the receiving agent. JWT signature, audience, expiry, revocation, and basic scopes are validated before agent logic is invoked.
+3. **Stage 03: Cedar Policy Authorization**: The middleware sends the request attributes (principal, action, resource, context) to the embedded Cedar engine. Cedar evaluates policies and returns `PERMIT` or `DENY`.
+   > **Critical Architecture Detail:** `context.token_valid == true` is supplied **exclusively by trusted server-side middleware** after successful cryptographic and revocation validation. It is **never** accepted directly from the agent request or LLM-generated parameters.
+4. **Stage 04: Autonomous Agent Execution**: If permitted, Agent B reasons on the incident, generates containment plans, and autonomously delegates audit sealing to Agent C. Agent C computes a SHA-256 digest and cryptographically signs it with an RSA-256 private key.
+5. **Stage 05: Security Verification**: Both successful operations (Scenario A) and unauthorized attempts (Scenario B) are recorded with full observability:
+   - Signed evidence verified against Agent C's RSA public key, with the delegation lineage recorded in the signed payload.
+   - The RSA signature verifies that the corresponding private key signed the evidence, while the validated Keycard token exchange chain establishes that the operations were legitimately delegated.
+
+---
+
+## 5. Live Demonstration Scenarios
+
+Use one consistent realistic incident scenario throughout:
+> *"Investigate unauthorized database access on the production customers table and seal findings."*
+
+### Scenario A — Authorized Operation (Expected: PERMIT)
+```bash
+python agent_a.py --scenario-a
+```
+- Alice authenticates via IdP.
+- Agent A delegates to Agent B with `incident:investigate` and `db:read`.
+- Agent B middleware intercepts, validates RS256 token and active session.
+- Cedar policy engine evaluates:
+  - `Principal`: `agent-b` | `Action`: `incident:investigate` | `Resource`: `production/customers`
+  - Decision: **`PERMIT`** (matches `policy_agent_b_investigate`).
+- Agent B executes, investigates logs, and autonomously delegates to Agent C.
+- Agent C middleware evaluates Cedar:
+  - `Principal`: `agent-c` | `Action`: `audit:write` | `Resource`: `audit/vault`
+  - Decision: **`PERMIT`** (matches `policy_agent_c_audit_vault`).
+- Agent C cryptographically seals the findings (SHA-256 digest + RS256 signature).
+
+### Scenario B — Prohibited Operation Attempt (Expected: DENY)
+```bash
+python agent_a.py --scenario-b
+```
+- Agent attempts a destructive `db:delete` operation on `production/customers`.
+- Middleware validates token.
+- Cedar evaluates the requested action against policy:
+  - `Principal`: `agent-b` | `Action`: `db:delete` | `Resource`: `production/customers`
+  - Decision: **`DENY`** (triggered by `policy_forbid_db_destruction`).
+- **Result:** Request is rejected with **`HTTP 403 Forbidden`**. The protected operation **never executes**!
+- **Key Takeaway:** Proves that an agent cannot execute a high-privilege destructive operation just because an LLM prompt generated it.
+
+---
+
+## 6. Authorization Observability View
+
+During the demonstration, the live authorization observability view provides real-time auditability:
+
+```text
+[IDENTITY] Subject: alice Actor: agent-a
+[TOKEN VALIDATION] Audience: agent-b Scope: incident:investigate db:read JWT Signature: VALID Revocation: ACTIVE
+[CEDAR AUTHORIZATION] Principal: agent-b Action: incident:investigate Resource: production/customers Decision: PERMIT
+[EXECUTION] Agent B: INVESTIGATION STARTED
+Agent B: INVESTIGATION COMPLETED
+```
+
+And for the unauthorized request:
+```text
+[IDENTITY] Subject: alice Actor: agent-a
+[TOKEN VALIDATION] Audience: agent-b Scope: incident:investigate db:read JWT Signature: VALID Revocation: ACTIVE
+[CEDAR AUTHORIZATION] Principal: agent-b Action: db:delete Resource: production/customers Decision: DENY
+[EXECUTION] Agent B: OPERATION BLOCKED Reason: Cedar policy forbid_db_destruction denied action 'db:delete' on 'production/customers'
+```
+
+---
+
+## 7. Human Identity vs. Machine Credentials & Delegation Lineage
 
 ### Distinguishing Human Users from Client Applications
 - **Machine-to-Machine (`client_credentials`)**: Authenticates an application acting on its own behalf. The token has `sub_profile: "app"` and `sub: "<client_id>"`. There is no human user present.
@@ -158,13 +272,13 @@ Token C:
 
 ---
 
-## 5. End-to-End Execution Sequence Diagram
+## 8. End-to-End Execution Sequence Diagram
 
 ```mermaid
 sequenceDiagram
     autonumber
     actor Alice as Alice (Human User)
-    participant IdP as Keycard IdP (OIDC Login)
+    participant IdP as Keycard IdP Simulator (Port 8088)
     participant A as Agent A (Orchestrator)
     participant STS as Keycard STS (8088)
     participant B_MW as Agent B Middleware
@@ -172,7 +286,7 @@ sequenceDiagram
     participant C_MW as Agent C Middleware
     participant C as Agent C (Vault Signer: 9003)
 
-    Alice->>IdP: 1. User Login (OIDC Authentication)
+    Alice->>IdP: 1. User Login (Local IdP Simulator)
     IdP-->>Alice: Alice's User Token (sub='alice', sub_profile='user')
 
     Alice->>A: 2. Task: Investigate suspicious DB access on production database and save findings to audit vault
@@ -205,7 +319,7 @@ sequenceDiagram
 
 ---
 
-## 6. Natural-Language Entry Point (`agent_a.py`)
+## 9. Natural-Language Entry Point (`agent_a.py`)
 
 Users interact with the system using **plain-English instructions**. No manual `curl` commands or token handling are required.
 
@@ -241,8 +355,8 @@ python agent_a.py "Investigate unauthorized database access on production custom
   • Required Scopes: ['incident:investigate', 'db:read', 'audit:write']
 
 ── AUTHENTICATION & TOKEN EXCHANGE ────────────────────────
-[Keycard IdP] Authenticating human user 'alice' on application client 'agent-a'...
-  • User Credential:    AUTHENTICATED via IdP (sub='alice', sub_profile='user')
+[Keycard STS/IdP Simulator] Authenticating human user 'alice' through local simulator...
+  • User Credential:    AUTHENTICATED via Local IdP Simulator (sub='alice', sub_profile='user')
   • Session ID:         sess_40c1524b4f34
   • User Root Scopes:   support:read tasks:delegate incident:investigate db:read audit:write
 
@@ -271,12 +385,12 @@ python agent_a.py "Investigate unauthorized database access on production custom
   • Signer:             Agent C (Audit Vault Signer)
   • Algorithm:          RS256 (RSASSA-PKCS1-v1_5 with SHA-256)
   • Evidence Digest:    sha256:dfd83251b9d3e3506121ff650e78188f68f98b24e040b502d5183bfadc8f6e68
-  • Delegated Lineage:  [alice -> agent-a -> agent-b -> agent-b -> agent-c]
+  • Delegated Lineage:  [alice -> agent-a -> agent-b -> agent-c]
   • Signature (B64):    S9kI1ZXRcjbOVjCaKhM1cQ1cOkxJxXJ1W86N...
 ----------------------------------------------------------------------
   ✔ CRYPTOGRAPHIC SIGNATURE VALID
     Evidence digest verified against Agent C RSA public key.
-    Lineage accountability and tamper-resistance mathematically proven.
+    Signed evidence verified, with the delegation lineage recorded in the signed payload.
 ======================================================================
 
 ── KEYCARD DELEGATION AUDIT LEDGER ────────────────────────
@@ -296,7 +410,7 @@ python agent_a.py "Investigate unauthorized database access on production custom
 
 ---
 
-## 7. Real-Time Middleware Event Logging
+## 10. Real-Time Middleware Event Logging
 
 Agent B and Agent C's embedded middleware (`KeycardAuthBackend`) emits structured logs in real time as requests are intercepted:
 
@@ -326,7 +440,7 @@ Agent B and Agent C's embedded middleware (`KeycardAuthBackend`) emits structure
 
 ---
 
-## 8. Security Defenses & Attack Testing
+## 11. Security Defenses & Attack Testing
 
 The gateway polices both authentication (401) and authorization/scope boundaries (403):
 
@@ -369,7 +483,7 @@ python agent_a.py --test-revocation
 
 ---
 
-## 9. Quickstart & Production Runbook
+## 12. Quickstart & Production Runbook
 
 ### Prerequisites
 - Python 3.10+
@@ -425,13 +539,14 @@ See [Raw `curl` Reproduction Guide](file:///home/berrybytes/.gemini/antigravity/
 
 ---
 
-## 10. File & Component Reference
+## 13. File & Component Reference
 
 | File | Role |
 |---|---|
-| [agent_a.py](file:///home/berrybytes/Office/Assignment/keycard/agent_a.py) | Natural language entry point and workflow orchestrator. |
-| [agent_b_server.py](file:///home/berrybytes/Office/Assignment/keycard/agent_b_server.py) | Agent B Incident Investigator (Port 9002), Google A2A server, Nemotron LLM reasoning. |
-| [agent_c_server.py](file:///home/berrybytes/Office/Assignment/keycard/agent_c_server.py) | Agent C Audit Vault Signer (Port 9003), RS256 cryptographic evidence signer. |
+| [agent_a.py](file:///home/berrybytes/Office/Assignment/keycard/agent_a.py) | Natural language entry point and workflow orchestrator supporting Scenario A & B. |
+| [agent_b_server.py](file:///home/berrybytes/Office/Assignment/keycard/agent_b_server.py) | Agent B Incident Investigator (Port 9002), Google A2A server, Nemotron LLM reasoning, Cedar middleware. |
+| [agent_c_server.py](file:///home/berrybytes/Office/Assignment/keycard/agent_c_server.py) | Agent C Audit Vault Signer (Port 9003), RS256 cryptographic evidence signer, Cedar middleware. |
+| [cedar_policy.py](file:///home/berrybytes/Office/Assignment/keycard/cedar_policy.py) | AWS Cedar Policy Engine (`cedarpy`) evaluating fine-grained ABAC policies for Agent B & C. |
 | [keycard_server.py](file:///home/berrybytes/Office/Assignment/keycard/keycard_server.py) | Keycard Local STS Server (Port 8088), RFC 8414 metadata, JWKS, RFC 8693 exchange. |
 | [verify_seal.py](file:///home/berrybytes/Office/Assignment/keycard/verify_seal.py) | Standalone CLI verifier for Agent C RSA digital signatures. |
 | [decode_jwt.py](file:///home/berrybytes/Office/Assignment/keycard/decode_jwt.py) | Runtime authorization visibility inspector (`act` claim, scopes, lineage). |

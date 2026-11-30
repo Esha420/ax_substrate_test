@@ -253,8 +253,25 @@ class KeycardAuditedInvestigatorExecutor(HelloWorldAgentExecutor):
         evidence_digest = None
         evidence_signature = None
 
-        # Autonomously delegate evidence signing to Agent C
-        if self.client_c is not None and self.agent_c_url is not None:
+        # Check if Agent A (Orchestrator) is managing downstream Agent C directly
+        orchestrator_managed = False
+        try:
+            call_ctx = getattr(context, "call_context", None)
+            headers = getattr(call_ctx, "state", {}).get("headers", {}) if call_ctx else {}
+            if not headers and hasattr(context, "metadata") and isinstance(context.metadata, dict):
+                headers = context.metadata
+            # Also check environment/query marker if headers aren't forwarded by A2A context builder
+            if isinstance(headers, dict) and str(headers.get("x-orchestrator-managed", "")).lower() == "true":
+                orchestrator_managed = True
+        except Exception:
+            pass
+
+        if "[ORCHESTRATOR_DIRECT]" in query:
+            orchestrator_managed = True
+            query = query.replace("[ORCHESTRATOR_DIRECT]", "").strip()
+
+        # Autonomously delegate evidence signing to Agent C unless orchestrator handles Agent C directly
+        if not orchestrator_managed and self.client_c is not None and self.agent_c_url is not None:
             print(f"  • {MAGENTA}AUTONOMOUS MULTI-HOP DELEGATION TRIGGERED:{RESET}", flush=True)
             print(f"    Agent B delegating evidence archival to Agent C ({self.agent_c_url})...", flush=True)
 
@@ -338,7 +355,77 @@ class AuditedKeycardBackend(KeycardAuthBackend):
             if auth_res:
                 creds, user = auth_res
 
-                # 1. Enforce Scope: Agent B strictly requires 'incident:investigate'
+                # Derive server-side action and target resource
+                req_action = conn.headers.get("X-Requested-Action")
+                if not req_action:
+                    if "db:delete" in user.scopes:
+                        req_action = "db:delete"
+                    else:
+                        req_action = "incident:investigate"
+                req_resource = conn.headers.get("X-Target-Resource", "production/customers")
+
+                # 1. Check real-time revocation with Keycard STS
+                import httpx
+                is_revoked = False
+                try:
+                    unverified = jwt.decode(user.access_token, options={"verify_signature": False})
+                    sid = unverified.get("sid")
+                    if sid:
+                        async with httpx.AsyncClient() as client:
+                            resp = await client.get(f"{self.sts_url}/oauth/revoked", timeout=1.0)
+                            if resp.status_code == 200 and sid in resp.json().get("revoked_sessions", []):
+                                is_revoked = True
+                                raise KeycardAuthError("invalid_token", f"Session '{sid}' has been revoked by central security policy.", status_code=401)
+                except KeycardAuthError:
+                    raise
+                except Exception:
+                    pass
+
+                # 2. CEDAR POLICY AUTHORIZATION (Stage 03)
+                from cedar_policy import evaluate_cedar, format_observability_block
+                cedar_context = {
+                    "root_subject": str(user.sub),
+                    "token_valid": not is_revoked
+                }
+
+                allowed, decision, diag = evaluate_cedar(
+                    principal_id="agent-b",
+                    action_id=req_action,
+                    resource_id=req_resource,
+                    context=cedar_context
+                )
+
+                obs_view = format_observability_block(
+                    subject=str(user.sub),
+                    actor=str(user.client_id),
+                    audience="agent-b",
+                    scope=" ".join(user.scopes),
+                    principal="agent-b",
+                    action=req_action,
+                    resource=req_resource,
+                    decision=decision,
+                    reason="Cedar policy forbid_db_destruction denied 'db:delete' on production resource" if req_action == "db:delete" else "No applicable permission in Cedar policy"
+                )
+
+                print(f"\n{BOLD}{CYAN}══════════════════════════════════════════════════════════════════════{RESET}", flush=True)
+                print(f"{BOLD}{CYAN}          AGENT B: AUTHORIZATION OBSERVABILITY VIEW                   {RESET}", flush=True)
+                print(f"{BOLD}{CYAN}══════════════════════════════════════════════════════════════════════{RESET}", flush=True)
+                print(obs_view, flush=True)
+                print(f"{BOLD}{CYAN}══════════════════════════════════════════════════════════════════════{RESET}\n", flush=True)
+
+                if not allowed:
+                    telemetry["blocked_requests"] += 1
+                    reason_msg = "Cedar policy forbid_db_destruction denied 'db:delete' on production resource" if req_action == "db:delete" else "Cedar policy evaluation DENY: Operation not permitted"
+                    print(f"\n{RED}[Agent B | {timestamp()}]{RESET} {BOLD}CEDAR SECURITY INTERCEPTION (403 Forbidden):{RESET}", flush=True)
+                    print(f"  • Principal: Keycard::Agent::\"agent-b\" (Actor: {user.client_id}, Sub: {user.sub})", flush=True)
+                    print(f"  • Action: Keycard::Action::\"{req_action}\"", flush=True)
+                    print(f"  • Resource: Keycard::Resource::\"{req_resource}\"", flush=True)
+                    print(f"  • Decision: {RED}DENY{RESET}", flush=True)
+                    print(f"  • Reason: {reason_msg}", flush=True)
+                    print(f"  • {GREEN}Execution Contained: Agent B Executor was NOT invoked!{RESET}\n", flush=True)
+                    raise KeycardAuthError("insufficient_scope", f"Cedar Policy Authorization DENY: Action '{req_action}' on '{req_resource}' is forbidden by central policy.", status_code=403)
+
+                # 3. Enforce Scope: Agent B strictly requires 'incident:investigate'
                 if "incident:investigate" not in user.scopes:
                     telemetry["blocked_requests"] += 1
                     print(f"\n{RED}[Agent B | {timestamp()}]{RESET} {BOLD}SECURITY INTERCEPTION (403 Forbidden):{RESET}", flush=True)
@@ -348,21 +435,6 @@ class AuditedKeycardBackend(KeycardAuthBackend):
                     print(f"  • {GREEN}Execution Contained: Agent B Executor was NOT invoked!{RESET}\n", flush=True)
                     raise KeycardAuthError("insufficient_scope", "Insufficient scope: requires 'incident:investigate'", status_code=403)
 
-                # 2. Check real-time revocation with Keycard STS
-                import httpx
-                try:
-                    unverified = jwt.decode(user.access_token, options={"verify_signature": False})
-                    sid = unverified.get("sid")
-                    if sid:
-                        async with httpx.AsyncClient() as client:
-                            resp = await client.get(f"{self.sts_url}/oauth/revoked", timeout=1.0)
-                            if resp.status_code == 200 and sid in resp.json().get("revoked_sessions", []):
-                                raise KeycardAuthError("invalid_token", f"Session '{sid}' has been revoked by central security policy.", status_code=401)
-                except KeycardAuthError:
-                    raise
-                except Exception:
-                    pass
-
                 print(f"\n{BOLD}{CYAN}[{timestamp()}] [AGENT B MIDDLEWARE] ── INCOMING A2A REQUEST ──{RESET}", flush=True)
                 print(f"  • Endpoint: {path} | Method: {conn.scope.get('method')}", flush=True)
                 print(f"  • Token Verification: {GREEN}VALID RS256 JWKS SIGNATURE{RESET} (Keycard STS Port 8088)", flush=True)
@@ -370,6 +442,7 @@ class AuditedKeycardBackend(KeycardAuthBackend):
                 print(f"  • Calling Client Application: client_id='{user.client_id}'", flush=True)
                 print(f"  • Required Scope: {MAGENTA}'incident:investigate'{RESET} | Held Scopes: {user.scopes}", flush=True)
                 print(f"  • Scope Evaluation: {GREEN}GRANTED (Policy Verified){RESET}", flush=True)
+                print(f"  • Cedar Policy Decision: {GREEN}PERMIT (policy_agent_b_investigate){RESET}", flush=True)
                 print(f"  • Middleware Action: {BOLD}{GREEN}PASSTHROUGH (Permitted){RESET} ➔ Yielding to Investigator Executor (A2A Handler will return response)\n", flush=True)
 
                 # Report successful Agent B authorization to central audit trail

@@ -163,7 +163,16 @@ class KeycardAuditedVaultExecutor(SignedAgentExecutor):
             pass
 
         chain = extract_delegation_chain(claims)
-        lineage_list = [caller.sub] + chain + [caller.client_id, "agent-c"]
+        # Avoid duplicate: chain already contains intermediate actors.
+        # Intended lineage: Alice (sub) -> Agent A (act) -> Agent B (act) -> Agent C (recipient)
+        dedup_chain = []
+        for c in chain:
+            if not dedup_chain or dedup_chain[-1] != c:
+                dedup_chain.append(c)
+        if not dedup_chain or dedup_chain[-1] != caller.client_id:
+            dedup_chain.append(caller.client_id)
+        
+        lineage_list = [caller.sub] + dedup_chain + ["agent-c"]
         lineage_str = " -> ".join(lineage_list)
 
         # Generate verifiable cryptographic evidence seal
@@ -276,7 +285,64 @@ class AuditedKeycardBackend(KeycardAuthBackend):
             if auth_res:
                 creds, user = auth_res
 
-                # 1. Enforce Scope: Agent C strictly requires 'audit:write'
+                # Derive server-side action and target resource
+                req_action = conn.headers.get("X-Requested-Action", "audit:write")
+                req_resource = conn.headers.get("X-Target-Resource", "audit/vault")
+
+                # 1. Check real-time revocation with Keycard STS
+                import httpx
+                is_revoked = False
+                try:
+                    unverified = jwt.decode(user.access_token, options={"verify_signature": False})
+                    sid = unverified.get("sid")
+                    if sid:
+                        async with httpx.AsyncClient() as client:
+                            resp = await client.get(f"{self.sts_url}/oauth/revoked", timeout=1.0)
+                            if resp.status_code == 200 and sid in resp.json().get("revoked_sessions", []):
+                                is_revoked = True
+                                raise KeycardAuthError("invalid_token", f"Session '{sid}' has been revoked by central security policy.", status_code=401)
+                except KeycardAuthError:
+                    raise
+                except Exception:
+                    pass
+
+                # 2. CEDAR POLICY AUTHORIZATION (Stage 03)
+                from cedar_policy import evaluate_cedar, format_observability_block
+                cedar_context = {
+                    "root_subject": str(user.sub),
+                    "token_valid": not is_revoked
+                }
+
+                allowed, decision, diag = evaluate_cedar(
+                    principal_id="agent-c",
+                    action_id=req_action,
+                    resource_id=req_resource,
+                    context=cedar_context
+                )
+
+                obs_view = format_observability_block(
+                    subject=str(user.sub),
+                    actor=str(user.client_id),
+                    audience="agent-c",
+                    scope=" ".join(user.scopes),
+                    principal="agent-c",
+                    action=req_action,
+                    resource=req_resource,
+                    decision=decision,
+                    reason="Cedar policy denied request on audit vault"
+                )
+
+                print(f"\n{BOLD}{CYAN}══════════════════════════════════════════════════════════════════════{RESET}", flush=True)
+                print(f"{BOLD}{CYAN}          AGENT C: AUTHORIZATION OBSERVABILITY VIEW                   {RESET}", flush=True)
+                print(f"{BOLD}{CYAN}══════════════════════════════════════════════════════════════════════{RESET}", flush=True)
+                print(obs_view, flush=True)
+                print(f"{BOLD}{CYAN}══════════════════════════════════════════════════════════════════════{RESET}\n", flush=True)
+
+                if not allowed:
+                    telemetry["blocked_requests"] += 1
+                    raise KeycardAuthError("insufficient_scope", f"Cedar Policy Authorization DENY: Action '{req_action}' on '{req_resource}' is forbidden by central policy.", status_code=403)
+
+                # 3. Enforce Scope: Agent C strictly requires 'audit:write'
                 if "audit:write" not in user.scopes:
                     telemetry["blocked_requests"] += 1
                     print(f"\n{RED}[Agent C | {timestamp()}]{RESET} {BOLD}SECURITY INTERCEPTION (403 Forbidden):{RESET}", flush=True)
@@ -286,21 +352,6 @@ class AuditedKeycardBackend(KeycardAuthBackend):
                     print(f"  • {GREEN}Execution Contained: Agent C Executor was NOT invoked!{RESET}\n", flush=True)
                     raise KeycardAuthError("insufficient_scope", "Insufficient scope: requires 'audit:write'", status_code=403)
 
-                # 2. Check real-time revocation with Keycard STS
-                import httpx
-                try:
-                    unverified = jwt.decode(user.access_token, options={"verify_signature": False})
-                    sid = unverified.get("sid")
-                    if sid:
-                        async with httpx.AsyncClient() as client:
-                            resp = await client.get(f"{self.sts_url}/oauth/revoked", timeout=1.0)
-                            if resp.status_code == 200 and sid in resp.json().get("revoked_sessions", []):
-                                raise KeycardAuthError("invalid_token", f"Session '{sid}' has been revoked by central security policy.", status_code=401)
-                except KeycardAuthError:
-                    raise
-                except Exception:
-                    pass
-
                 print(f"\n{BOLD}{CYAN}[{timestamp()}] [AGENT C MIDDLEWARE] ── INCOMING A2A REQUEST ──{RESET}", flush=True)
                 print(f"  • Endpoint: {path} | Method: {conn.scope.get('method')}", flush=True)
                 print(f"  • Token Verification: {GREEN}VALID RS256 JWKS SIGNATURE{RESET} (Keycard STS Port 8088)", flush=True)
@@ -308,6 +359,7 @@ class AuditedKeycardBackend(KeycardAuthBackend):
                 print(f"  • Calling Client Application: client_id='{user.client_id}' (Agent B)", flush=True)
                 print(f"  • Required Scope: {MAGENTA}'audit:write'{RESET} | Held Scopes: {user.scopes}", flush=True)
                 print(f"  • Scope Evaluation: {GREEN}GRANTED (Permission Attenuation Verified){RESET}", flush=True)
+                print(f"  • Cedar Policy Decision: {GREEN}PERMIT (policy_agent_c_audit_vault){RESET}", flush=True)
                 print(f"  • Middleware Action: {BOLD}{GREEN}PASSTHROUGH (Permitted){RESET} ➔ Yielding to Audit Vault Signer (A2A Handler will return response)\n", flush=True)
 
                 # Report successful Agent C authorization to central audit trail

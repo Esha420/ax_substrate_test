@@ -54,7 +54,13 @@ REVOKED_SESSIONS = set()
 
 # Defined policies in Keycard zone: allowed delegators -> permitted downstream targets
 ALLOWED_DELEGATIONS = {
-    "agent-a": ["agent-b", "http://127.0.0.1:9002", "https://api.github.com"],
+    "agent-a": [
+        "agent-b",
+        "http://127.0.0.1:9002",
+        "agent-c",
+        "http://127.0.0.1:9003",
+        "https://api.github.com",
+    ],
     "agent-b": ["agent-c", "http://127.0.0.1:9003"],
 }
 
@@ -130,7 +136,7 @@ class KeycardHandler(BaseHTTPRequestHandler):
             return
 
         # 3. JWKS Endpoint for RemoteAuthProvider / JWTVerifier
-        if self.path == "/oauth/jwks":
+        if self.path in ["/oauth/jwks", "/.well-known/jwks.json"]:
             self._send_json(200, {"keys": [PUBLIC_JWK]})
             return
 

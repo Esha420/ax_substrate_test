@@ -133,7 +133,7 @@ def verify_seal(input_data: str):
         )
         print(f"  {BOLD}{GREEN}✔ CRYPTOGRAPHIC SIGNATURE VALID{RESET}")
         print(f"    Evidence digest verified against Agent C RSA public key.")
-        print(f"    Lineage accountability and tamper-resistance mathematically proven.")
+        print(f"    Signed evidence verified, with the delegation lineage recorded in the signed payload.")
         print(f"{BOLD}{CYAN}======================================================================{RESET}\n")
         return True
     except Exception as e:
